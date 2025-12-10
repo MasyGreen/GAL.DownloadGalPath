@@ -1,0 +1,9 @@
+.idea/
+Include/
+Lib/
+venv/
+Scripts/
+__pycache__/
+dist
+Download
+config.json
