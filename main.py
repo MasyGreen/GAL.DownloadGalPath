@@ -2,7 +2,8 @@ import json
 import os
 import datetime
 import sys
-from ftplib import FTP
+import ssl
+from ftplib import FTP_TLS
 from shutil import copy2
 import collections
 import keyboard
@@ -80,16 +81,34 @@ def get_ftp_list_file(app_settings:AppSettings):
     else:
         try:
             # Считаем, что двух уровневая структура
-            ftp = FTP(app_settings.host, app_settings.user, app_settings.password)
-            root_dirs = ftp.nlst()
-            for root_dir in root_dirs:  # корневые каталоги
-                ftp.cwd(f'\\{root_dir}')  # переход в подкаталог
-                sub_dirs = ftp.nlst()  # список файлов в подкаталоге
-                for sub_dir in sub_dirs:
-                    _row = {"file_path": f'{app_settings.host}\\{root_dir}\\{sub_dir}', "file_name": sub_dir.upper(), "ftp_dir": root_dir}
-                    # Для отладки ограничить длину len
-                    result.append(_row)
-            ftp.close()
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+            enc = "utf-8"
+
+            ftps = FTP_TLS(context=ctx)
+            ftps.encoding = enc
+            ftps.connect(app_settings.host, 21, timeout=15)
+
+            try:
+                ftps.login(app_settings.user, app_settings.password)
+                ftps.prot_p()
+                root_dirs = ftps.nlst()
+                for root_dir in root_dirs:  # корневые каталоги
+                    ftps.cwd(f'\\{root_dir}')  # переход в подкаталог
+                    sub_dirs = ftps.nlst()  # список файлов в подкаталоге
+                    for sub_dir in sub_dirs:
+                        _row = {"file_path": f'{app_settings.host}\\{root_dir}\\{sub_dir}',
+                                "file_name": sub_dir.upper(), "ftp_dir": root_dir}
+                        # Для отладки ограничить длину len
+                        result.append(_row)
+                ftps.quit()
+            except Exception as e:
+                print(enc, "->", e)
+                ftps.close()
         except Exception as e:
             printmsg.print_error(f'FTP: {app_settings.host=}, {app_settings.user=}, {app_settings.password=} {e}')
 
@@ -124,7 +143,7 @@ def parse_ftp_list_name(list_ftp_file):
         item["index_version"] = index_file_version
         item["index_name"] = index_file_name
 
-def ftp_get_modify_datetime(ftp: FTP, filename: str) -> datetime:
+def ftp_get_modify_datetime(ftp: FTP_TLS, filename: str) -> datetime:
     """
     Попытаться получить время изменения файла с FTP.
     Использует MDTM (возвращает время в UTC по RFC). Возвращает timezone-aware datetime (UTC).
@@ -141,35 +160,58 @@ def ftp_get_modify_datetime(ftp: FTP, filename: str) -> datetime:
 def download_file_from_ftp(app_settings:AppSettings,remote_dir:str, remote_path:str, local_path:str):
     printmsg.print_header(f'F: СКАЧИВАНИЕ FTP')
     try:
-        ftp = FTP(app_settings.host, app_settings.user, app_settings.password, timeout=400)
-        ftp.cwd(f'\\{remote_dir}')  # переход в подкаталог
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+
+        enc = "utf-8"
+        ftps = FTP_TLS(context=ctx)
+        ftps.encoding = enc
+        ftps.connect(app_settings.host, 21, timeout=15)
         try:
+            ftps.login(app_settings.user, app_settings.password)
+            ftps.prot_p()
+            ftps.nlst()
 
-            # получить время изменения на сервере (UTC)
+            ftps.cwd(f'\\{remote_dir}')  # переход в подкаталог
             try:
-                dt_utc = ftp_get_modify_datetime(ftp, remote_path)
-            except Exception as ex:
-                printmsg.print_error(f'Не удалось получить время с FTP: {ex}')
-                dt_utc = None
 
-            # скачать файл корректно (закроет файловый дескриптор)
-            with open(local_path, 'wb') as f:
-                ftp.retrbinary("RETR " + remote_path, f.write)
+                # получить время изменения на сервере (UTC)
+                try:
+                    dt_utc = ftp_get_modify_datetime(ftps, remote_path)
+                except Exception as ex:
+                    printmsg.print_error(f'Не удалось получить время с FTP: {ex}')
+                    dt_utc = None
 
-            ftp.quit()
-            ftp.close()
+                # скачать файл корректно (закроет файловый дескриптор)
+                with open(local_path, 'wb') as f:
+                    ftps.retrbinary("RETR " + remote_path, f.write)
 
-            file_date = CLUNCDate.unc_to_moskow(dt_utc, printmsg)
+                ftps.quit()
+                ftps.close()
 
-            dt_epoch = file_date.timestamp()
-            os.utime(local_path, (dt_epoch, dt_epoch))
+                file_date = CLUNCDate.unc_to_moskow(dt_utc, printmsg)
 
+                dt_epoch = file_date.timestamp()
+                os.utime(local_path, (dt_epoch, dt_epoch))
+
+            except Exception as e:
+                printmsg.print_error(f"Connection Error\n{e}")
+
+            ftps.quit()
         except Exception as e:
-            printmsg.print_error(f"Connection Error\n{e}")
+            print(enc, "->", e)
+            ftps.close()
+
+
+
 
     except Exception as e:
         printmsg.print_error(f"Couldn't find server\n{e}")
-    ftp.close()  # Close FTP connection
+    ftps.close()  # Close FTP connection
     ftp = None
 
 # Запуск скачивания файлов по списку
